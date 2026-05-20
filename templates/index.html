@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>47Leads &mdash; Lead Filter</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="container">
+  <h1>47Leads</h1>
+  <p class="subtitle">Filter leads from CSV exports</p>
+
+  <div id="alerts"></div>
+
+  <div class="card upload-area" id="upload-card">
+    <h2>Upload CSV</h2>
+    <form id="upload-form" enctype="multipart/form-data">
+      <input type="file" id="file-input" accept=".csv" required>
+      <button type="submit">Upload</button>
+    </form>
+  </div>
+
+  <div id="mapping-panel" class="card hidden">
+    <h2>Match Columns</h2>
+    <p class="hint">Tell us what each column contains. Samples from your file are shown below.</p>
+    <div id="mapping-columns"></div>
+    <button id="confirm-mapping" class="primary">Confirm Mapping &amp; Filter</button>
+  </div>
+
+  <div id="filter-panel" class="card hidden">
+    <h2>Filters</h2>
+    <div class="filter-grid">
+      <div class="filter-row">
+        <label for="lead-type">Lead Type:</label>
+        <select id="lead-type">
+          <option value="no_website">No Website</option>
+          <option value="diy_website">DIY Website</option>
+          <option value="either">Either</option>
+        </select>
+      </div>
+      <div class="filter-row">
+        <label for="min-rating">Min Rating:</label>
+        <input type="number" id="min-rating" value="4.0" step="0.1" min="0" max="5">
+      </div>
+      <div class="filter-row">
+        <label for="min-reviews">Min Reviews:</label>
+        <input type="number" id="min-reviews" value="5" step="1" min="0">
+      </div>
+      <details class="filter-accordion" open>
+        <summary>Chain Blacklist</summary>
+        <textarea id="chain-blacklist" rows="3"></textarea>
+      </details>
+      <details class="filter-accordion">
+        <summary>Low-Quality URL Keywords</summary>
+        <textarea id="diy-keywords" rows="4"></textarea>
+      </details>
+    </div>
+    <div class="button-row">
+      <button id="apply-filters">Apply Filters</button>
+      <button id="export-btn" class="secondary">Export CSV</button>
+    </div>
+  </div>
+
+  <div id="stats-bar" class="hidden">
+    <span id="stat-total"></span>
+    <span id="stat-passed" class="good"></span>
+    <span id="stat-filtered" class="bad"></span>
+  </div>
+
+  <div id="table-container" class="hidden">
+    <table id="leads-table">
+      <thead>
+        <tr>
+          <th data-col="score" data-dir="desc">Score</th>
+          <th data-col="name">Name</th>
+          <th data-col="rating">Rating</th>
+          <th data-col="review_count">Reviews</th>
+          <th data-col="phone">Phone</th>
+          <th data-col="website">Website</th>
+          <th data-col="google_maps_link">GMaps</th>
+        </tr>
+      </thead>
+      <tbody id="table-body"></tbody>
+    </table>
+  </div>
+
+  <div id="empty-state" class="card hidden">
+    <p>No leads found. Try adjusting your filters.</p>
+  </div>
+</div>
+
+<script>
+var allRows = [];
+var filteredRows = [];
+var duplicateIndices = [];
+
+var FIELD_TYPES = [
+  { value: "name", label: "Name" },
+  { value: "rating", label: "Rating (1-5)" },
+  { value: "review_count", label: "Review Count" },
+  { value: "phone", label: "Phone" },
+  { value: "website", label: "Website URL" },
+  { value: "google_maps_link", label: "GMaps Link" },
+  { value: "ignore", label: "Ignore this column" },
+];
+
+function autoDetectType(header, samples) {
+  var h = header.toLowerCase();
+  var allVals = (header + " " + samples.join(" ")).toLowerCase();
+
+  if (/name|title|business|company/i.test(h)) return "name";
+
+  if (samples.length > 0) {
+    if (samples.every(function(s) { return /google.*\.com\/maps|maps\.app\.goo|goo\.gl\/maps/i.test(s); })) return "google_maps_link";
+
+    if (samples.every(function(s) { return /^https?:\/\//i.test(s); })) return "website";
+
+    var nums = samples.map(function(s) {
+      var cleaned = s.replace(/[^\d.]/g, "");
+      var f = parseFloat(cleaned);
+      return isNaN(f) ? null : f;
+    }).filter(function(v) { return v !== null; });
+
+    if (nums.length >= samples.length * 0.7) {
+      if (nums.every(function(v) { return v >= 0.5 && v <= 5.0; })) return "rating";
+      if (nums.some(function(v) { return v > 5; })) return "review_count";
+      return "review_count";
+    }
+
+    if (samples.every(function(s) { return /^\+?\d[\d\s\-().]{6,}/.test(s); })) return "phone";
+    if (samples.every(function(s) { return /^\(\d/.test(s) || /^\d{3}[-\s]/.test(s); })) return "phone";
+  }
+
+  if (/rating|stars|score/i.test(h)) return "rating";
+  if (/review|count/i.test(h)) return "review_count";
+  if (/phone|tel|mobile|call/i.test(h)) return "phone";
+  if (/maps|google.*maps|goo\.gl|maps\.app\.goo/i.test(h) || /maps|google.*maps|goo\.gl|maps\.app\.goo/i.test(allVals)) return "google_maps_link";
+  if (/website|url|link|href/i.test(h)) return "website";
+
+  return "ignore";
+}
+
+function showAlert(msg, type) {
+  var el = document.getElementById('alerts');
+  var cls = type === 'error' ? 'alert alert-error' : 'alert alert-warning';
+  el.innerHTML = '<div class="' + cls + '">' + msg + '</div>';
+}
+
+function clearAlerts() {
+  document.getElementById('alerts').innerHTML = '';
+}
+
+document.getElementById('upload-form').addEventListener('submit', function(e) {
+  e.preventDefault();
+  clearAlerts();
+
+  var fileInput = document.getElementById('file-input');
+  var file = fileInput.files[0];
+  if (!file) return;
+
+  var formData = new FormData();
+  formData.append('file', file);
+
+  fetch('/api/upload', { method: 'POST', body: formData })
+    .then(function(r) { return r.json(); })
+    .then(function(data) {
+      if (data.error) {
+        showAlert(data.error, 'error');
+        return;
+      }
+      document.getElementById('upload-card').classList.add('hidden');
+      showMappingPanel(data.columns, data.total_rows);
+    })
+    .catch(function(err) {
+      showAlert('Upload failed: ' + err.message, 'error');
+    });
+});
+
+function showMappingPanel(columns, totalRows) {
+  var container = document.getElementById('mapping-columns');
+  container.innerHTML = '';
+
+  columns.forEach(function(col) {
+    var sampleText = col.samples.length > 0
+      ? col.samples.map(function(s) { return escapeHtml(s); }).join('<br>')
+      : '<em>(empty)</em>';
+
+    var detected = autoDetectType(col.header, col.samples);
+
+    var options = FIELD_TYPES.map(function(ft) {
+      var sel = ft.value === detected ? ' selected' : '';
+      return '<option value="' + ft.value + '"' + sel + '>' + ft.label + '</option>';
+    }).join('');
+
+    var div = document.createElement('div');
+    div.className = 'mapping-col';
+    div.innerHTML =
+      '<div class="mapping-header">' +
+        '<span class="col-num">Col ' + (col.index + 1) + '</span> ' +
+        '<code>' + escapeHtml(col.header) + '</code>' +
+        '<span class="auto-badge" title="Auto-detected">' + FIELD_TYPES.find(function(f) { return f.value === detected; }).label + '</span>' +
+      '</div>' +
+      '<div class="mapping-body">' +
+        '<div class="mapping-samples">' + sampleText + '</div>' +
+        '<select class="mapping-select" data-col="' + col.index + '">' + options + '</select>' +
+      '</div>';
+    container.appendChild(div);
+  });
+
+  document.getElementById('mapping-panel').classList.remove('hidden');
+}
+
+document.getElementById('confirm-mapping').addEventListener('click', function() {
+  clearAlerts();
+
+  var selects = document.querySelectorAll('.mapping-select');
+  var columnMap = {};
+  selects.forEach(function(sel) {
+    columnMap[sel.getAttribute('data-col')] = sel.value;
+  });
+
+  fetch('/api/map', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ column_map: columnMap })
+  })
+    .then(function(r) { return r.json(); })
+    .then(function(data) {
+      if (data.error) {
+        showAlert(data.error, 'error');
+        return;
+      }
+
+      allRows = data.rows;
+      filteredRows = data.filtered_rows;
+      duplicateIndices = [];
+
+      if (data.warnings && data.warnings.length > 0) {
+        showAlert(data.warnings.join('<br>'), 'warning');
+      }
+
+      document.getElementById('lead-type').value = data.config.lead_type;
+      document.getElementById('chain-blacklist').value = data.config.chain_blacklist.join(',');
+      document.getElementById('diy-keywords').value = data.config.diy_keywords.join(',');
+      document.getElementById('min-rating').value = data.config.min_rating != null ? data.config.min_rating : '';
+      document.getElementById('min-reviews').value = data.config.min_reviews != null ? data.config.min_reviews : '';
+
+      document.getElementById('mapping-panel').classList.add('hidden');
+      document.getElementById('filter-panel').classList.remove('hidden');
+      document.getElementById('stats-bar').classList.remove('hidden');
+      document.getElementById('table-container').classList.remove('hidden');
+      document.getElementById('empty-state').classList.add('hidden');
+
+      updateStats(data);
+      renderTable(filteredRows);
+    })
+    .catch(function(err) {
+      showAlert('Mapping failed: ' + err.message, 'error');
+    });
+});
+
+document.getElementById('apply-filters').addEventListener('click', function() {
+  clearAlerts();
+
+  var config = {
+    lead_type: document.getElementById('lead-type').value,
+    chain_blacklist: parseKeywords(document.getElementById('chain-blacklist').value),
+    diy_keywords: parseKeywords(document.getElementById('diy-keywords').value),
+    min_rating: parseFloatOrNull(document.getElementById('min-rating').value),
+    min_reviews: parseIntOrNull(document.getElementById('min-reviews').value),
+  };
+
+  fetch('/api/filter', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(config)
+  })
+    .then(function(r) { return r.json(); })
+    .then(function(data) {
+      filteredRows = data.filtered_rows;
+      updateStats(data);
+      renderTable(filteredRows);
+    })
+    .catch(function(err) {
+      showAlert('Filter failed: ' + err.message, 'error');
+    });
+});
+
+function parseKeywords(str) {
+  if (!str) return [];
+  return str.split(',').map(function(k) { return k.trim(); }).filter(Boolean);
+}
+
+function parseFloatOrNull(val) {
+  if (!val) return null;
+  var f = parseFloat(val);
+  return isNaN(f) ? null : f;
+}
+
+function parseIntOrNull(val) {
+  if (!val) return null;
+  var i = parseInt(val, 10);
+  return isNaN(i) ? null : i;
+}
+
+document.getElementById('export-btn').addEventListener('click', function() {
+  window.location.href = '/api/export';
+});
+
+document.getElementById('leads-table').addEventListener('click', function(e) {
+  var th = e.target.closest('th[data-col]');
+  if (!th) return;
+  var col = th.getAttribute('data-col');
+  var dir = th.getAttribute('data-dir') === 'asc' ? 'desc' : 'asc';
+  th.setAttribute('data-dir', dir);
+
+  filteredRows.sort(function(a, b) {
+    var va = a[col], vb = b[col];
+    if (va == null) va = '';
+    if (vb == null) vb = '';
+    if (typeof va === 'number' && typeof vb === 'number') {
+      return dir === 'asc' ? va - vb : vb - va;
+    }
+    va = String(va).toLowerCase();
+    vb = String(vb).toLowerCase();
+    if (va < vb) return dir === 'asc' ? -1 : 1;
+    if (va > vb) return dir === 'asc' ? 1 : -1;
+    return 0;
+  });
+  renderTable(filteredRows);
+});
+
+function updateStats(data) {
+  document.getElementById('stat-total').textContent = 'Total: ' + data.total;
+  document.getElementById('stat-passed').textContent = 'Passed: ' + data.passed;
+  document.getElementById('stat-filtered').textContent = 'Filtered: ' + data.filtered_out;
+}
+
+function renderTable(rows) {
+  var tbody = document.getElementById('table-body');
+  if (rows.length === 0) {
+    tbody.innerHTML = '';
+    document.getElementById('empty-state').classList.remove('hidden');
+    return;
+  }
+  document.getElementById('empty-state').classList.add('hidden');
+
+  tbody.innerHTML = rows.map(function(row, i) {
+    var nameHtml = escapeHtml(row.name || '');
+    if (!row.website) {
+      nameHtml = '<span class="lead-icon" title="No website">&#127758;</span> ' + nameHtml;
+    } else if (row.website.indexOf('facebook.com') > -1 || row.website.indexOf('instagram.com') > -1 || row.website.indexOf('linkedin.com') > -1) {
+      nameHtml = '<span class="lead-icon" title="Social page only">&#128296;</span> ' + nameHtml;
+    }
+
+    var website = row.website || '';
+    var websiteLabel = row.website_label || '';
+    var websiteHtml = website ? '<a href="' + escapeHtml(website) + '" target="_blank" class="website-tag">' + escapeHtml(websiteLabel) + '</a>' : '<span class="empty">&#127758; none</span>';
+    var mapsLink = row.google_maps_link || '';
+    var mapsHtml = mapsLink ? '<a class="maps-icon" href="' + escapeHtml(mapsLink) + '" target="_blank" title="Open in Google Maps">&#128205;</a>' : '<span class="empty">&mdash;</span>';
+    var phone = row.phone || '<span class="empty">&mdash;</span>';
+    var rating = row.rating != null ? row.rating : '<span class="empty">&mdash;</span>';
+    var reviews = row.review_count != null ? row.review_count : '<span class="empty">&mdash;</span>';
+    var score = row.score != null ? row.score : 0;
+
+    return '<tr>' +
+      '<td class="score-cell">' + score + '</td>' +
+      '<td>' + nameHtml + '</td>' +
+      '<td>' + rating + '</td>' +
+      '<td>' + reviews + '</td>' +
+      '<td>' + phone + '</td>' +
+      '<td>' + websiteHtml + '</td>' +
+      '<td>' + mapsHtml + '</td>' +
+      '</tr>';
+  }).join('');
+}
+
+function escapeHtml(str) {
+  return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+</script>
+</body>
+</html>
